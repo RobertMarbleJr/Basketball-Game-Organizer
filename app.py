@@ -34,10 +34,10 @@ EVENT_RULES = {
 
 def validate_event(items, title, period, cue, tipoff=None, exclude_id=None):
     if title not in EVENT_RULES:
-        raise ValueError("Unknown event. See the Event Word Bank.")
+        raise ValueError("Unknown event.")
     allowed, note = EVENT_RULES[title]
     if period not in allowed:
-        raise ValueError(f"{title} cannot be scheduled in {period}. Allowed: {', '.join(allowed)}.")
+        raise ValueError(f"{title} cannot be scheduled in {period}.")
     cue = parse_cue(period, cue)
     if period == "Pregame" and tipoff:
         start = datetime.strptime(tipoff.strip().upper(), "%I:%M %p").time()
@@ -65,9 +65,12 @@ def parse_cue(period, cue):
         a,b = map(int, cue.split(":"))
         limit = 5 if period=="Overtime" else 10
         if not (0<=a<=limit and 0<=b<60 and (a<limit or b==0)):
-            raise ValueError(f"Use a game clock from {limit:02d}:00 to 00:00 remaining")
+            raise ValueError(f"Game clock is outside the permitted range of {limit:02d}:00 to 00:00 remaining")
         return f"{a:02d}:{b:02d}"
-    return datetime.strptime(cue.upper(), "%I:%M %p").strftime("%I:%M %p")
+    try:
+        return datetime.strptime(cue.upper(), "%I:%M %p").strftime("%I:%M %p")
+    except ValueError:
+        raise ValueError("Invalid wall-clock time or missing AM/PM.") from None
 def rows(items):
     def key(e):
         period = PERIODS.index(e["period"])
@@ -115,67 +118,69 @@ TOOLS=[{"type":"function","name":"schedule_event",
         "strict":True,"parameters":{"type":"object","properties":{
             "event_id":{"type":"string"},"period":{"type":"string","enum":PERIODS},
             "cue":{"type":"string"}},"required":["event_id","period","cue"],"additionalProperties":False}}]
-TOOLS.append({"type":"function","name":"ask_followup","description":"Ask for required clarification or confirmation before making an unresolved scheduling change.","strict":True,"parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":False}})
+TOOLS.append({"type":"function","name":"reject_request","description":"Reject an invalid, incomplete, ambiguous or unsupported request without correcting it.","strict":True,"parameters":{"type":"object","properties":{"reason":{"type":"string","enum":["Invalid event period","Invalid time","Missing required information","Ambiguous instruction","Unsupported event or instruction","Invalid event ID","Conflicting instructions"]}},"required":["reason"],"additionalProperties":False}})
 
-def ai_request(items, request, tipoff, pending=None):
-    items=list(items or [])
-    if not request.strip(): return items,rows(items),"Enter a request.", pending
-    key=os.getenv("OPENAI_API_KEY")
-    if not key: return items,rows(items),"Scheduling service is not connected. Configure OPENAI_API_KEY before starting the application.", pending
+REJECTED = "Invalid entry. Please try again."
+
+def ai_request(items, request, tipoff):
+    original = [dict(e) for e in (items or [])]
+    def reject(reason="Invalid or incomplete instruction."):
+        return original, rows(original), f"{REJECTED} Reason: {reason}"
+    if not request.strip():
+        return reject("No instruction entered.")
+    try:
+        datetime.strptime(tipoff.strip().upper(), "%I:%M %p")
+    except ValueError:
+        return reject("Invalid tipoff time.")
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        return original, rows(original), "Scheduling service is not connected."
     try:
         from openai import OpenAI
-        client=OpenAI(api_key=key)
-        history=[{"role":"user","content":json.dumps({"tipoff":tipoff,"events":items,"request":request,"pending_conversation":pending})}]
-        notes=[]
-        final_text=""
-        followup=None
-        completed=False
-        for _ in range(5):
-            result=client.responses.create(model="gpt-4.1-mini",tools=TOOLS,
-                instructions=("You are a basketball game operations scheduling assistant. "
-                 "Basketball quarters have 10:00 game-clock time remaining at their start. "
-                 "For '5 minutes into first quarter' use First Quarter, 05:00 remaining. "
-                 "Never infer actual wall-clock time from game clock. "
-                 "For halftime, postgame or pregame ask for explicit real time unless given. "
-                 "Use tool calls to change the schedule; never claim success without tool result. "
-                 "For changes/removals of duplicate events, require an ID. "
-                 "Do not invent unsupported event types. Recognize synonyms such as starting five or starting lineup introductions as Starting Lineups. "
-                 "Do not silently move rejected events to another period; explain the rejection and ask for confirmation. "
-                 "For in-game sponsor recognition and promotions, treat cues as planned stoppages, not live play. "
-                 "The pending conversation contains previous user requests and actual tool outcomes. Resolve only unfinished actions; never repeat successful actions. A yes confirms only an explicit proposal; ask for any missing time. A no or cancel abandons the pending action. A new unrelated request replaces the pending action. "
-                 "When more user input is required, call ask_followup with a specific question and do not make the unconfirmed change. Otherwise finish without asking optional questions. After a successful correction, do not ask whether the user wants more events or confirmation of an already completed action. Ask only for genuinely missing information. If a follow-up is needed, use ask_followup, not a question in plain text. "
-                 "Allowed event periods and conditions: " + json.dumps(EVENT_RULES)),
-                input=history)
-            history.extend(result.output)
-            calls=[x for x in result.output if x.type=="function_call"]
-            if not calls:
-                completed=True
-                if result.output_text: final_text = result.output_text
-                break
-            for call in calls:
-                args=json.loads(call.arguments)
-                if call.name=="ask_followup":
-                    followup=args["question"]
-                    message=followup
-                elif call.name=="schedule_event":
-                    items,_,message=add(items,args["title"],args["period"],args["cue"],tipoff)
-                elif call.name=="remove_event":
-                    items,_,message=delete(items,args["event_id"])
-                elif call.name=="change_event":
-                    items,_,message=change(items,args["event_id"],args["period"],args["cue"],tipoff)
-                else: message="Unknown tool."
-                if call.name != "ask_followup":
-                    notes.append(message)
-                history.append({"type":"function_call_output","call_id":call.call_id,
-                                "output":json.dumps({"result":message})})
-            if followup:
-                break
-        if not completed and not followup:
-            followup="The request was not fully resolved. What would you like to do next?"
-        context = {"previous":pending,"request":request,"outcomes":notes,"question":followup} if followup else None
-        return items,rows(items),"\n".join(notes) or ("" if followup else final_text or "No change."),context
-    except Exception as exc:
-        return items,rows(items),"Could not process your request. Check the API configuration and billing.",pending
+        client = OpenAI(api_key=key)
+        result = client.responses.create(model="gpt-4.1-mini", tools=TOOLS,
+            tool_choice="required",
+            instructions=("Translate the user's explicit scheduling instructions into tool calls. "
+                "Reject the entire request if any part is invalid, incomplete, ambiguous or unsupported. "
+                "Never ask questions, offer suggestions, infer missing details, repair invalid times, "
+                "or substitute a different period or event. Use reject_request instead. "
+                "Preserve the requested period and time exactly, except for formatting and explicit "
+                "elapsed-to-remaining game clock conversion. Quarters are 10 minutes; overtime is 5. "
+                "Pregame, halftime and postgame require explicit wall-clock time with AM/PM. "
+                "Pregame must be before tipoff on the same day. Require exact IDs for changes and removals. "
+                "Recognize starting five and starting lineup introductions as Starting Lineups. "
+                "All requested operations must be included in this single response. "
+                "Allowed rules: " + json.dumps(EVENT_RULES)),
+            input=[{"role":"user","content":json.dumps({"tipoff":tipoff,"events":original,"request":request})}])
+        calls = [x for x in result.output if x.type == "function_call"]
+        if not calls:
+            return reject()
+        for call in calls:
+            if call.name == "reject_request":
+                reason = json.loads(call.arguments).get("reason")
+                allowed_reasons = TOOLS[-1]["parameters"]["properties"]["reason"]["enum"]
+                return reject(reason if reason in allowed_reasons else "Invalid instruction.")
+        working = [dict(e) for e in original]
+        notes = []
+        for call in calls:
+            args = json.loads(call.arguments)
+            if call.name == "schedule_event":
+                working, _, message = add(working, args["title"], args["period"], args["cue"], tipoff)
+                valid = message.startswith("Added ")
+            elif call.name == "change_event":
+                working, _, message = change(working, args["event_id"], args["period"], args["cue"], tipoff)
+                valid = message.startswith("Updated event ")
+            elif call.name == "remove_event":
+                working, _, message = delete(working, args["event_id"])
+                valid = message == "Removed."
+            else:
+                return reject()
+            if not valid:
+                return reject(message.removeprefix("Rejected: "))
+            notes.append(message)
+        return working, rows(working), "\n".join(notes)
+    except Exception:
+        return original, rows(original), "Could not process your request. Please try again."
 
 
 st.set_page_config(page_title="Basketball Game Day Scheduler", page_icon="🏀", layout="wide")
@@ -207,31 +212,18 @@ with st.expander("Available events, game periods and example instructions", expa
 - Remove event ID abc123.
 
 For quarters, use game-clock time remaining. For pregame, halftime and postgame, use real time.""")
-if "pending" not in st.session_state:
-    st.session_state.pending = None
-pending = st.session_state.pending
+st.session_state.pop("pending", None)
 if st.session_state.status:
-    st.text(st.session_state.status)
-if pending:
-    st.info(pending["question"])
-with st.form("instructions", clear_on_submit=True):
-    request = st.text_area(
-        "Your response" if pending else "Your instructions",
-        placeholder="Answer the question or enter a corrected instruction." if pending else "Describe the next event...",
-        height=150,
-    )
-    submitted = st.form_submit_button("Update Game Script", type="primary")
-if pending and st.button("Cancel and return to new events"):
-    st.session_state.pending = None
-    st.session_state.status = "Pending request cancelled. Existing events are unchanged."
-    st.rerun()
-if submitted:
-    if pending and request.strip().lower().rstrip(".! ") in {"no", "cancel", "never mind", "nevermind", "no thanks", "no thank you"}:
-        st.session_state.pending = None
-        st.session_state.status = "Pending request cancelled. Existing events are unchanged."
+    if st.session_state.status.startswith((REJECTED, "Could not", "Scheduling service")):
+        st.error(st.session_state.status)
     else:
-        with st.spinner("Updating game script..."):
-            st.session_state["items"], _, st.session_state.status, st.session_state.pending = ai_request(st.session_state["items"], request, tipoff, pending)
+        st.success(st.session_state.status)
+with st.form("instructions", clear_on_submit=True):
+    request = st.text_area("Your instructions", placeholder="Describe the next event...", height=150)
+    submitted = st.form_submit_button("Update Game Script", type="primary")
+if submitted:
+    with st.spinner("Updating game script..."):
+        st.session_state["items"], _, st.session_state.status = ai_request(st.session_state["items"], request, tipoff)
     st.rerun()
 st.subheader("Game Script")
 headers = ["ID", "Period", "Time / Game clock", "Event", "Personnel"]
