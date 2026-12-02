@@ -19,6 +19,46 @@ STAFF = {"National Anthem":"PA Announcer, Audio Operator",
          "Timeout Promotion":"PA Announcer, DJ",
          "Halftime Performance":"Game Operations Director, DJ",
          "Postgame Recognition":"PA Announcer"}
+QUARTERS = ("First Quarter", "Second Quarter", "Third Quarter", "Fourth Quarter")
+GAME_PERIODS = QUARTERS + ("Overtime",)
+EVENT_RULES = {
+    "National Anthem": (("Pregame",), "Once per game"),
+    "Team Entrance": (("Pregame",), "Before tipoff"),
+    "Starting Lineups": (("Pregame",), "Before tipoff"),
+    "Sponsor Recognition": (tuple(PERIODS), "During stoppages if in-game"),
+    "Media Timeout": (QUARTERS, "Designated media stoppages only"),
+    "Timeout Promotion": (GAME_PERIODS, "During a timeout only"),
+    "Halftime Performance": (("Halftime",), "Halftime only"),
+    "Postgame Recognition": (("Postgame",), "After the final buzzer"),
+}
+
+def validate_event(items, title, period, cue, tipoff=None, exclude_id=None):
+    if title not in EVENT_RULES:
+        raise ValueError("Unknown event. See the Event Word Bank.")
+    allowed, note = EVENT_RULES[title]
+    if period not in allowed:
+        raise ValueError(f"{title} cannot be scheduled in {period}. Allowed: {', '.join(allowed)}.")
+    cue = parse_cue(period, cue)
+    if period == "Pregame" and tipoff:
+        start = datetime.strptime(tipoff.strip().upper(), "%I:%M %p").time()
+        if datetime.strptime(cue, "%I:%M %p").time() >= start:
+            raise ValueError("Pregame events must occur before tipoff (same-day schedule).")
+    if title == "National Anthem" and any(e["title"] == title and e["id"] != exclude_id for e in items):
+        raise ValueError("National Anthem can only be scheduled once per game.")
+    return cue
+
+def change(items, event_id, period, cue, tipoff=None):
+    items = [dict(e) for e in (items or [])]
+    match = next((e for e in items if e["id"] == event_id), None)
+    if not match:
+        return items, rows(items), "Event ID not found."
+    try:
+        cue = validate_event(items, match["title"], period, cue, tipoff, event_id)
+    except ValueError as exc:
+        return items, rows(items), f"Rejected: {exc}"
+    match.update(period=period, cue=cue)
+    return items, rows(items), f"Updated event {event_id}."
+
 def parse_cue(period, cue):
     cue = cue.strip()
     if period in ["First Quarter", "Second Quarter", "Third Quarter", "Fourth Quarter", "Overtime"]:
@@ -36,11 +76,11 @@ def rows(items):
             return (period,-(a*60+b))
         return (period,datetime.strptime(e["cue"], "%I:%M %p").time())
     return [[e["id"],e["period"],e["cue"],e["title"],e["staff"]] for e in sorted(items,key=key)]
-def add(items, title, period, cue):
+def add(items, title, period, cue, tipoff=None):
     items=list(items or [])
     if title not in LIBRARY: return items,rows(items),"Unknown event."
-    try: cue=parse_cue(period,cue)
-    except Exception as exc: return items,rows(items),f"Invalid time: {exc}"
+    try: cue=validate_event(items,title,period,cue,tipoff)
+    except ValueError as exc: return items,rows(items),f"Rejected: {exc}"
     item={"id":uuid.uuid4().hex[:6],"title":title,"period":period,"cue":cue,"staff":STAFF[title]}
     items.append(item)
     return items,rows(items),f"Added {title} ({period}, {cue})."
@@ -60,7 +100,7 @@ def export(items, home, away, tipoff):
     return path,"Export ready."
 
 TOOLS=[{"type":"function","name":"schedule_event",
-        "description":"Schedule an event occurrence, including duplicates. For quarters use game-clock MM:SS remaining, not wall-clock time.",
+        "description":"Schedule an event occurrence, subject to event restrictions. For quarters use game-clock MM:SS remaining, not wall-clock time.",
         "strict":True,"parameters":{"type":"object","properties":{
             "title":{"type":"string","enum":LIBRARY},
             "period":{"type":"string","enum":PERIODS},
@@ -94,7 +134,10 @@ def ai_request(items, request, tipoff):
                  "For halftime, postgame or pregame ask for explicit real time unless given. "
                  "Use tool calls to change the schedule; never claim success without tool result. "
                  "For changes/removals of duplicate events, require an ID. "
-                 "Do not invent unsupported event types."),
+                 "Do not invent unsupported event types. Recognize synonyms such as starting five or starting lineup introductions as Starting Lineups. "
+                 "Do not silently move rejected events to another period; explain the rejection and ask for confirmation. "
+                 "For in-game sponsor recognition and promotions, treat cues as planned stoppages, not live play. "
+                 "Allowed event periods and conditions: " + json.dumps(EVENT_RULES)),
                 input=history)
             history.extend(result.output)
             calls=[x for x in result.output if x.type=="function_call"]
@@ -104,18 +147,11 @@ def ai_request(items, request, tipoff):
             for call in calls:
                 args=json.loads(call.arguments)
                 if call.name=="schedule_event":
-                    items,_,message=add(items,args["title"],args["period"],args["cue"])
+                    items,_,message=add(items,args["title"],args["period"],args["cue"],tipoff)
                 elif call.name=="remove_event":
                     items,_,message=delete(items,args["event_id"])
                 elif call.name=="change_event":
-                    match=next((x for x in items if x["id"]==args["event_id"]),None)
-                    if match:
-                        try:
-                            cue=parse_cue(args["period"],args["cue"])
-                            match.update(period=args["period"],cue=cue)
-                            message="Updated event "+match["id"]
-                        except Exception as exc: message="Error: "+str(exc)
-                    else: message="Event ID not found."
+                    items,_,message=change(items,args["event_id"],args["period"],args["cue"],tipoff)
                 else: message="Unknown tool."
                 notes.append(message)
                 history.append({"type":"function_call_output","call_id":call.call_id,
@@ -127,6 +163,15 @@ def ai_request(items, request, tipoff):
 
 st.set_page_config(page_title="Basketball Game Day Scheduler", page_icon="🏀", layout="wide")
 st.title("🏀 Basketball Game Day Scheduler")
+with st.sidebar:
+    st.header("Event Word Bank")
+    st.caption("Recognized events and scheduling restrictions")
+    for title, (allowed, note) in EVENT_RULES.items():
+        st.markdown(f"**{title}**")
+        label = "All game periods" if allowed == tuple(PERIODS) else ", ".join(allowed)
+        st.caption(f"Allowed: {label}. {note}.")
+    st.divider()
+    st.caption("In-game cues are planned stoppages; confirm actual stoppages with game officials.")
 st.write("Set your tipoff time, then describe the changes you want to make.")
 if "items" not in st.session_state:
     st.session_state["items"] = []
@@ -137,7 +182,7 @@ home = a.text_input("Home team", "Home")
 away = b.text_input("Visiting team", "Visitors")
 tipoff = c.text_input("Tipoff time", "7:00 PM")
 with st.expander("Available events, game periods and example instructions", expanded=True):
-    st.write("**Available events:** " + " · ".join(LIBRARY))
+    st.write("See the Event Word Bank in the sidebar for permitted events and periods.")
     st.write("**Game periods:** " + " · ".join(PERIODS))
     st.markdown("""- Schedule the National Anthem at 6:50 PM during pregame.
 - Add Sponsor Recognition with 05:00 remaining in the first quarter.
