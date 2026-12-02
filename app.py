@@ -115,16 +115,21 @@ TOOLS=[{"type":"function","name":"schedule_event",
         "strict":True,"parameters":{"type":"object","properties":{
             "event_id":{"type":"string"},"period":{"type":"string","enum":PERIODS},
             "cue":{"type":"string"}},"required":["event_id","period","cue"],"additionalProperties":False}}]
-def ai_request(items, request, tipoff):
+TOOLS.append({"type":"function","name":"ask_followup","description":"Ask for required clarification or confirmation before making an unresolved scheduling change.","strict":True,"parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":False}})
+
+def ai_request(items, request, tipoff, pending=None):
     items=list(items or [])
-    if not request.strip(): return items,rows(items),"Enter a request."
+    if not request.strip(): return items,rows(items),"Enter a request.", pending
     key=os.getenv("OPENAI_API_KEY")
-    if not key: return items,rows(items),"Scheduling service is not connected. Configure OPENAI_API_KEY before starting the application."
+    if not key: return items,rows(items),"Scheduling service is not connected. Configure OPENAI_API_KEY before starting the application.", pending
     try:
         from openai import OpenAI
         client=OpenAI(api_key=key)
-        history=[{"role":"user","content":json.dumps({"tipoff":tipoff,"events":items,"request":request})}]
+        history=[{"role":"user","content":json.dumps({"tipoff":tipoff,"events":items,"request":request,"pending_conversation":pending})}]
         notes=[]
+        final_text=""
+        followup=None
+        completed=False
         for _ in range(5):
             result=client.responses.create(model="gpt-4.1-mini",tools=TOOLS,
                 instructions=("You are a basketball game operations scheduling assistant. "
@@ -137,28 +142,40 @@ def ai_request(items, request, tipoff):
                  "Do not invent unsupported event types. Recognize synonyms such as starting five or starting lineup introductions as Starting Lineups. "
                  "Do not silently move rejected events to another period; explain the rejection and ask for confirmation. "
                  "For in-game sponsor recognition and promotions, treat cues as planned stoppages, not live play. "
+                 "The pending conversation contains previous user requests and actual tool outcomes. Resolve only unfinished actions; never repeat successful actions. A yes confirms only an explicit proposal; ask for any missing time. A no or cancel abandons the pending action. A new unrelated request replaces the pending action. "
+                 "When more user input is required, call ask_followup with a specific question and do not make the unconfirmed change. Otherwise finish without asking optional questions. After a successful correction, do not ask whether the user wants more events or confirmation of an already completed action. Ask only for genuinely missing information. If a follow-up is needed, use ask_followup, not a question in plain text. "
                  "Allowed event periods and conditions: " + json.dumps(EVENT_RULES)),
                 input=history)
             history.extend(result.output)
             calls=[x for x in result.output if x.type=="function_call"]
             if not calls:
-                if result.output_text: notes.append(result.output_text)
+                completed=True
+                if result.output_text: final_text = result.output_text
                 break
             for call in calls:
                 args=json.loads(call.arguments)
-                if call.name=="schedule_event":
+                if call.name=="ask_followup":
+                    followup=args["question"]
+                    message=followup
+                elif call.name=="schedule_event":
                     items,_,message=add(items,args["title"],args["period"],args["cue"],tipoff)
                 elif call.name=="remove_event":
                     items,_,message=delete(items,args["event_id"])
                 elif call.name=="change_event":
                     items,_,message=change(items,args["event_id"],args["period"],args["cue"],tipoff)
                 else: message="Unknown tool."
-                notes.append(message)
+                if call.name != "ask_followup":
+                    notes.append(message)
                 history.append({"type":"function_call_output","call_id":call.call_id,
                                 "output":json.dumps({"result":message})})
-        return items,rows(items),"\n".join(notes) or "No change."
+            if followup:
+                break
+        if not completed and not followup:
+            followup="The request was not fully resolved. What would you like to do next?"
+        context = {"previous":pending,"request":request,"outcomes":notes,"question":followup} if followup else None
+        return items,rows(items),"\n".join(notes) or ("" if followup else final_text or "No change."),context
     except Exception as exc:
-        return items,rows(items),"Could not process your request. Check the API configuration and billing."
+        return items,rows(items),"Could not process your request. Check the API configuration and billing.",pending
 
 
 st.set_page_config(page_title="Basketball Game Day Scheduler", page_icon="🏀", layout="wide")
@@ -190,14 +207,32 @@ with st.expander("Available events, game periods and example instructions", expa
 - Remove event ID abc123.
 
 For quarters, use game-clock time remaining. For pregame, halftime and postgame, use real time.""")
-with st.form("instructions"):
-    request = st.text_area("Your instructions", height=150)
-    submitted = st.form_submit_button("Update Game Script", type="primary")
-if submitted:
-    with st.spinner("Updating game script..."):
-        st.session_state["items"], _, st.session_state.status = ai_request(st.session_state["items"], request, tipoff)
+if "pending" not in st.session_state:
+    st.session_state.pending = None
+pending = st.session_state.pending
 if st.session_state.status:
     st.text(st.session_state.status)
+if pending:
+    st.info(pending["question"])
+with st.form("instructions", clear_on_submit=True):
+    request = st.text_area(
+        "Your response" if pending else "Your instructions",
+        placeholder="Answer the question or enter a corrected instruction." if pending else "Describe the next event...",
+        height=150,
+    )
+    submitted = st.form_submit_button("Update Game Script", type="primary")
+if pending and st.button("Cancel and return to new events"):
+    st.session_state.pending = None
+    st.session_state.status = "Pending request cancelled. Existing events are unchanged."
+    st.rerun()
+if submitted:
+    if pending and request.strip().lower().rstrip(".! ") in {"no", "cancel", "never mind", "nevermind", "no thanks", "no thank you"}:
+        st.session_state.pending = None
+        st.session_state.status = "Pending request cancelled. Existing events are unchanged."
+    else:
+        with st.spinner("Updating game script..."):
+            st.session_state["items"], _, st.session_state.status, st.session_state.pending = ai_request(st.session_state["items"], request, tipoff, pending)
+    st.rerun()
 st.subheader("Game Script")
 headers = ["ID", "Period", "Time / Game clock", "Event", "Personnel"]
 records = [dict(zip(headers, row)) for row in rows(st.session_state["items"])]
