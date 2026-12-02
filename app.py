@@ -51,13 +51,13 @@ def change(items, event_id, period, cue, tipoff=None):
     items = [dict(e) for e in (items or [])]
     match = next((e for e in items if e["id"] == event_id), None)
     if not match:
-        return items, rows(items), "Event ID not found."
+        return items, rows(items), "Event not found."
     try:
         cue = validate_event(items, match["title"], period, cue, tipoff, event_id)
     except ValueError as exc:
         return items, rows(items), f"Rejected: {exc}"
     match.update(period=period, cue=cue)
-    return items, rows(items), f"Updated event {event_id}."
+    return items, rows(items), f"Updated event: {match['title']} ({period}, {cue})."
 
 def parse_cue(period, cue):
     cue = cue.strip()
@@ -90,7 +90,7 @@ def add(items, title, period, cue, tipoff=None):
 def delete(items, event_id):
     items=list(items or [])
     new=[e for e in items if e["id"]!=event_id.strip()]
-    return new,rows(new),"Removed." if len(new)!=len(items) else "ID not found."
+    return new,rows(new),"Removed." if len(new)!=len(items) else "Event not found."
 def export(items, home, away, tipoff):
     try: tipoff=datetime.strptime(tipoff.strip().upper(),"%I:%M %p").strftime("%I:%M %p")
     except ValueError: return None,"Tipoff should look like 7:00 PM."
@@ -98,8 +98,8 @@ def export(items, home, away, tipoff):
     with open(path,"w",newline="",encoding="utf-8") as f:
         writer=csv.writer(f)
         writer.writerow(["Home",home,"Visitor",away,"Tipoff",tipoff])
-        writer.writerow(["ID","Period","Cue","Event","Personnel"])
-        writer.writerows(rows(items or []))
+        writer.writerow(["Period","Cue","Event","Personnel"])
+        writer.writerows(row[1:] for row in rows(items or []))
     return path,"Export ready."
 
 TOOLS=[{"type":"function","name":"schedule_event",
@@ -110,15 +110,15 @@ TOOLS=[{"type":"function","name":"schedule_event",
             "cue":{"type":"string","description":"Quarter: MM:SS remaining; pregame/halftime/postgame: h:mm AM/PM"}},
             "required":["title","period","cue"],"additionalProperties":False}},
        {"type":"function","name":"remove_event",
-        "description":"Remove an existing event by its exact ID.",
+        "description":"Remove an existing event using its internal ID resolved from the user’s event name, period and time.",
         "strict":True,"parameters":{"type":"object","properties":{"event_id":{"type":"string"}},
         "required":["event_id"],"additionalProperties":False}},
        {"type":"function","name":"change_event",
-        "description":"Change the period or cue for an existing event by exact ID.",
+        "description":"Change an existing event using its internal ID resolved from the user’s event name, period and time.",
         "strict":True,"parameters":{"type":"object","properties":{
             "event_id":{"type":"string"},"period":{"type":"string","enum":PERIODS},
             "cue":{"type":"string"}},"required":["event_id","period","cue"],"additionalProperties":False}}]
-TOOLS.append({"type":"function","name":"reject_request","description":"Reject an invalid, incomplete, ambiguous or unsupported request without correcting it.","strict":True,"parameters":{"type":"object","properties":{"reason":{"type":"string","enum":["Invalid event period","Invalid time","Missing required information","Ambiguous instruction","Unsupported event or instruction","Invalid event ID","Conflicting instructions"]}},"required":["reason"],"additionalProperties":False}})
+TOOLS.append({"type":"function","name":"reject_request","description":"Reject an invalid, incomplete, ambiguous or unsupported request without correcting it.","strict":True,"parameters":{"type":"object","properties":{"reason":{"type":"string","enum":["Invalid event period","Invalid time","Missing required information","Ambiguous instruction","Unsupported event or instruction","Event not found","Conflicting instructions"]}},"required":["reason"],"additionalProperties":False}})
 
 REJECTED = "Invalid entry. Please try again."
 
@@ -147,7 +147,7 @@ def ai_request(items, request, tipoff):
                 "Preserve the requested period and time exactly, except for formatting and explicit "
                 "elapsed-to-remaining game clock conversion. Quarters are 10 minutes; overtime is 5. "
                 "Pregame, halftime and postgame require explicit wall-clock time with AM/PM. "
-                "Pregame must be before tipoff on the same day. Require exact IDs for changes and removals. "
+                "Pregame must be before tipoff on the same day. For changes and removals, resolve the user’s event name and any supplied original period and cue against the existing events. A unique event name is sufficient. If multiple events match or supplied details do not match, reject. Never require the user to supply an internal ID. Never guess which event to change. "
                 "Recognize starting five and starting lineup introductions as Starting Lineups. "
                 "All requested operations must be included in this single response. "
                 "Allowed rules: " + json.dumps(EVENT_RULES)),
@@ -206,10 +206,12 @@ tipoff = c.text_input("Tipoff time", "7:00 PM")
 with st.expander("Available events, game periods and example instructions", expanded=True):
     st.write("See the Event Word Bank in the sidebar for permitted events and periods.")
     st.write("**Game periods:** " + " · ".join(PERIODS))
-    st.markdown("""- Schedule the National Anthem at 6:50 PM during pregame.
+    st.markdown("""### Examples
+- Schedule the National Anthem at 6:50 PM during pregame.
+- Schedule Starting Lineups during pregame at 6:55 PM.
 - Add Sponsor Recognition with 05:00 remaining in the first quarter.
-- Move event ID abc123 to 04:00 remaining in the second quarter.
-- Remove event ID abc123.
+- Move the National Anthem from 6:50 PM to 6:45 PM.
+- Remove the Halftime Performance scheduled at 7:45 PM.
 
 For quarters, use game-clock time remaining. For pregame, halftime and postgame, use real time.""")
 st.session_state.pop("pending", None)
@@ -226,8 +228,8 @@ if submitted:
         st.session_state["items"], _, st.session_state.status = ai_request(st.session_state["items"], request, tipoff)
     st.rerun()
 st.subheader("Game Script")
-headers = ["ID", "Period", "Time / Game clock", "Event", "Personnel"]
-records = [dict(zip(headers, row)) for row in rows(st.session_state["items"])]
+headers = ["Period", "Time / Game clock", "Event", "Personnel"]
+records = [dict(zip(headers, row[1:])) for row in rows(st.session_state["items"])]
 if records:
     st.dataframe(records, hide_index=True, use_container_width=True)
 else:
@@ -237,8 +239,8 @@ try:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Home", home, "Visitor", away, "Tipoff", formatted])
-    writer.writerow(["ID", "Period", "Cue", "Event", "Personnel"])
-    writer.writerows(rows(st.session_state["items"]))
+    writer.writerow(["Period", "Cue", "Event", "Personnel"])
+    writer.writerows(row[1:] for row in rows(st.session_state["items"]))
     st.download_button("Export Game Script (CSV)", buffer.getvalue(), "basketball_game_script.csv", "text/csv")
 except ValueError:
     st.warning("Tipoff should look like 7:00 PM to export the script.")
