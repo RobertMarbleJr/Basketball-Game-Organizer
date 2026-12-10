@@ -234,13 +234,23 @@ if records:
     st.dataframe(records, hide_index=True, use_container_width=True)
 else:
     st.info("Your game script is empty. Enter an instruction to get started.")
+ordered = rows(st.session_state["items"])
+headers = ["Time", "Event", "Personnel Involved"]
 try:
     formatted = datetime.strptime(tipoff.strip().upper(), "%I:%M %p").strftime("%I:%M %p")
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(["Home", home, "Visitor", away, "Tipoff", formatted])
-    writer.writerow(["Period", "Cue", "Event", "Personnel"])
-    writer.writerows(row[1:] for row in rows(st.session_state["items"]))
+    writer.writerow([f"{home} vs. {away}", "Tipoff", formatted])
+    for period in PERIODS:
+        section = [row[2:] for row in ordered if row[1] == period]
+        if period == "Overtime" and not section:
+            continue
+        writer.writerow([])
+        writer.writerow([period.upper()])
+        writer.writerow(headers)
+        writer.writerows(section)
+        if not section:
+            writer.writerow(["", "No events scheduled.", ""])
     st.download_button("Export Game Script (CSV)", buffer.getvalue(), "basketball_game_script.csv", "text/csv")
 except ValueError:
     st.warning("Tipoff should look like 7:00 PM to export the script.")
