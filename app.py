@@ -32,6 +32,17 @@ EVENT_RULES = {
     "Postgame Recognition": (("Postgame",), "After the final buzzer"),
 }
 
+# Planning bounds, not predictions of actual stoppages or final buzzer.
+# Same-day games only; minimum elapsed regulation time includes 15-minute halftime.
+def wall_minutes(value):
+    t = datetime.strptime(value.strip().upper(), "%I:%M %p")
+    return t.hour * 60 + t.minute
+
+def validate_schedule(items, tipoff):
+    wall_minutes(tipoff)
+    for e in items:
+        validate_event(items, e["title"], e["period"], e["cue"], tipoff, e["id"])
+
 def validate_event(items, title, period, cue, tipoff=None, exclude_id=None):
     if title not in EVENT_RULES:
         raise ValueError("Unknown event.")
@@ -39,12 +50,32 @@ def validate_event(items, title, period, cue, tipoff=None, exclude_id=None):
     if period not in allowed:
         raise ValueError(f"{title} cannot be scheduled in {period}.")
     cue = parse_cue(period, cue)
-    if period == "Pregame" and tipoff:
-        start = datetime.strptime(tipoff.strip().upper(), "%I:%M %p").time()
-        if datetime.strptime(cue, "%I:%M %p").time() >= start:
+    if tipoff and period not in GAME_PERIODS:
+        offset = wall_minutes(cue) - wall_minutes(tipoff)
+        if period == "Pregame" and offset >= 0:
             raise ValueError("Pregame events must occur before tipoff (same-day schedule).")
-    if title == "National Anthem" and any(e["title"] == title and e["id"] != exclude_id for e in items):
-        raise ValueError("National Anthem can only be scheduled once per game.")
+        if period == "Halftime" and offset < 20:
+            raise ValueError("Halftime cannot begin before 20 minutes of regulation play.")
+        if period == "Postgame" and offset < 55:
+            raise ValueError("Postgame cannot begin before 40 minutes of play and 15 minutes of halftime.")
+    if title in ("Media Timeout", "Timeout Promotion") and cue == "00:00":
+        raise ValueError("00:00 is a period break, not a planned timeout.")
+    if title == "Media Timeout" and cue > "05:00":
+        raise ValueError("Planned media timeout cues must be at or below 05:00; actual earlier triggers depend on officials.")
+    for e in items:
+        if e["id"] == exclude_id:
+            continue
+        if title == "National Anthem" and e["title"] == title:
+            raise ValueError("National Anthem can only be scheduled once per game.")
+        if e["period"] == period and e["cue"] == cue:
+            if e["title"] == title:
+                raise ValueError("Identical event already scheduled.")
+            if set(STAFF[title].split(", ")) & set(e["staff"].split(", ")):
+                raise ValueError(f"Personnel conflict with {e['title']} at {cue}.")
+        if period == "Halftime" and e["period"] == "Postgame" and wall_minutes(cue) >= wall_minutes(e["cue"]):
+            raise ValueError("Halftime must precede postgame.")
+        if period == "Postgame" and e["period"] == "Halftime" and wall_minutes(cue) <= wall_minutes(e["cue"]):
+            raise ValueError("Postgame must follow halftime.")
     return cue
 
 def change(items, event_id, period, cue, tipoff=None):
@@ -60,8 +91,13 @@ def change(items, event_id, period, cue, tipoff=None):
     return items, rows(items), f"Updated event: {match['title']} ({period}, {cue})."
 
 def parse_cue(period, cue):
+    if not isinstance(cue, str):
+        raise ValueError("Time must be text.")
     cue = cue.strip()
     if period in ["First Quarter", "Second Quarter", "Third Quarter", "Fourth Quarter", "Overtime"]:
+        import re
+        if not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}", cue):
+            raise ValueError("Game clock must use MM:SS.")
         a,b = map(int, cue.split(":"))
         limit = 5 if period=="Overtime" else 10
         if not (0<=a<=limit and 0<=b<60 and (a<limit or b==0)):
@@ -91,16 +127,65 @@ def delete(items, event_id):
     items=list(items or [])
     new=[e for e in items if e["id"]!=event_id.strip()]
     return new,rows(new),"Removed." if len(new)!=len(items) else "Event not found."
-def export(items, home, away, tipoff):
-    try: tipoff=datetime.strptime(tipoff.strip().upper(),"%I:%M %p").strftime("%I:%M %p")
-    except ValueError: return None,"Tipoff should look like 7:00 PM."
-    path=os.path.join(tempfile.gettempdir(),"basketball_game_script.csv")
-    with open(path,"w",newline="",encoding="utf-8") as f:
-        writer=csv.writer(f)
-        writer.writerow(["Home",home,"Visitor",away,"Tipoff",tipoff])
-        writer.writerow(["Period","Cue","Event","Personnel"])
-        writer.writerows(row[1:] for row in rows(items or []))
-    return path,"Export ready."
+def excel_export(items, home, away, tipoff):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.worksheet.page import PageMargins
+    validate_schedule(items, tipoff)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Game Script"
+    ws.sheet_view.showGridLines = False
+    def cell(r, c, value, fill=None, bold=False, color="172B3A", size=11):
+        x = ws.cell(r, c, str(value))
+        x.data_type = "s"  # Never interpret team names as formulas.
+        x.font = Font(name="Calibri", size=size, bold=bold, color=color)
+        x.alignment = Alignment(vertical="center", wrap_text=True)
+        if fill: x.fill = PatternFill("solid", fgColor=fill)
+        return x
+    def band(r, value, fill, size):
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
+        cell(r, 1, value, fill, True, "FFFFFF", size)
+        ws.row_dimensions[r].height = 28
+    band(1, "BASKETBALL GAME DAY SCRIPT", "173C35", 18)
+    band(2, f"{home} vs. {away}  |  Tipoff: {datetime.strptime(tipoff.strip().upper(), '%I:%M %p').strftime('%I:%M %p')}", "315B51", 12)
+    ws.merge_cells("A3:C3")
+    cell(3, 1, "Quarter cues = time remaining. All in-game stoppages and halftime/postgame times are provisional.", "E8F0EC")
+    ws.row_dimensions[3].height = 32
+    ordered = rows(items)
+    r = 5
+    for period in PERIODS:
+        section = [row[2:] for row in ordered if row[1] == period]
+        if period == "Overtime" and not section: continue
+        band(r, period.upper(), "173C35", 12)
+        r += 1
+        for c, label in enumerate(("Time", "Event", "Personnel Involved"), 1):
+            cell(r, c, label, "DCE9E3", True)
+        ws.row_dimensions[r].height = 24
+        r += 1
+        for i, values in enumerate(section or [["", "No events scheduled.", ""]]):
+            for c, value in enumerate(values, 1):
+                x = cell(r, c, value, "F1F5F3" if i % 2 == 0 else "FFFFFF")
+                x.border = Border(bottom=Side(style="thin", color="D7E1DC"))
+            ws.row_dimensions[r].height = 30
+            r += 1
+        r += 1
+    for col, width in (("A", 19), ("B", 37), ("C", 48)):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "A5"
+    ws.print_options.horizontalCentered = True
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_title_rows = "1:3"
+    ws.print_area = f"A1:C{r-2}"
+    ws.page_margins = PageMargins(left=.3, right=.3, top=.4, bottom=.4, header=.15, footer=.15)
+    ws.oddFooter.center.text = "Page &P of &N"
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
 
 TOOLS=[{"type":"function","name":"schedule_event",
         "description":"Schedule an event occurrence, subject to event restrictions. For quarters use game-clock MM:SS remaining, not wall-clock time.",
@@ -178,6 +263,10 @@ def ai_request(items, request, tipoff):
             if not valid:
                 return reject(message.removeprefix("Rejected: "))
             notes.append(message)
+        try:
+            validate_schedule(working, tipoff)
+        except ValueError as exc:
+            return reject(str(exc))
         return working, rows(working), "\n".join(notes)
     except Exception:
         return original, rows(original), "Could not process your request. Please try again."
@@ -202,7 +291,19 @@ if "status" not in st.session_state:
 a,b,c = st.columns(3)
 home = a.text_input("Home team", "Home")
 away = b.text_input("Visiting team", "Visitors")
-tipoff = c.text_input("Tipoff time", "7:00 PM")
+def check_tipoff_change():
+    proposed = st.session_state["tipoff_input"]
+    try:
+        validate_schedule(st.session_state["items"], proposed)
+    except ValueError as exc:
+        st.session_state["tipoff_input"] = st.session_state["accepted_tipoff"]
+        st.session_state.status = f"{REJECTED} Reason: Tipoff change rejected: {exc}"
+    else:
+        st.session_state["accepted_tipoff"] = proposed
+        st.session_state.status = "Tipoff updated."
+if "accepted_tipoff" not in st.session_state:
+    st.session_state["accepted_tipoff"] = "7:00 PM"
+tipoff = c.text_input("Tipoff time", "7:00 PM", key="tipoff_input", on_change=check_tipoff_change)
 with st.expander("Available events, game periods and example instructions", expanded=True):
     st.write("See the Event Word Bank in the sidebar for permitted events and periods.")
     st.write("**Game periods:** " + " · ".join(PERIODS))
@@ -234,23 +335,9 @@ if records:
     st.dataframe(records, hide_index=True, use_container_width=True)
 else:
     st.info("Your game script is empty. Enter an instruction to get started.")
-ordered = rows(st.session_state["items"])
-headers = ["Time", "Event", "Personnel Involved"]
 try:
-    formatted = datetime.strptime(tipoff.strip().upper(), "%I:%M %p").strftime("%I:%M %p")
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    writer.writerow([f"{home} vs. {away}", "Tipoff", formatted])
-    for period in PERIODS:
-        section = [row[2:] for row in ordered if row[1] == period]
-        if period == "Overtime" and not section:
-            continue
-        writer.writerow([])
-        writer.writerow([period.upper()])
-        writer.writerow(headers)
-        writer.writerows(section)
-        if not section:
-            writer.writerow(["", "No events scheduled.", ""])
-    st.download_button("Export Game Script (CSV)", buffer.getvalue(), "basketball_game_script.csv", "text/csv")
-except ValueError:
-    st.warning("Tipoff should look like 7:00 PM to export the script.")
+    validate_schedule(st.session_state["items"], tipoff)
+    st.download_button("Export Game Script (Excel)", excel_export(st.session_state["items"], home, away, tipoff),
+                       "basketball_game_script.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+except ValueError as exc:
+    st.warning(f"Cannot export: {exc}")
