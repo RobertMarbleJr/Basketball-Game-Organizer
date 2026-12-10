@@ -169,7 +169,7 @@ def ai_request(items, request, tipoff):
                 valid = message.startswith("Added ")
             elif call.name == "change_event":
                 working, _, message = change(working, args["event_id"], args["period"], args["cue"], tipoff)
-                valid = message.startswith("Updated event ")
+                valid = message.startswith("Updated event:")
             elif call.name == "remove_event":
                 working, _, message = delete(working, args["event_id"])
                 valid = message == "Removed."
